@@ -32,7 +32,7 @@ public:
 class MyFrame : public wxFrame
 {
 public:
-  MyFrame(const wxString &title, string imagePath, int colorMode, int quantMode, int Q1, int Q2, int Q3);
+  MyFrame(const wxString &title, unsigned char *inData, int w, int h);
 
 private:
   void OnPaint(wxPaintEvent &event);
@@ -57,7 +57,7 @@ void uniformQuantize(float *data, int width, int height, int Q1, int Q2, int Q3)
 /** Performs optimized quantization */
 void optimizedQuantize(float *data, int width, int height, int Q1, int Q2, int Q3);
 /** Process quantization */
-void processQuantize(float *data, int width, int height, int colorMode, int quantMode, int Q1, int Q2, int Q3);
+long long processQuantize(unsigned char *inData, int width, int height, int colorMode, int quantMode, int Q1, int Q2, int Q3);
 
 /** Definitions */
 
@@ -99,7 +99,11 @@ bool MyApp::OnInit()
     return false;
   }
 
-  MyFrame *frame = new MyFrame("Image Display", imagePath, colorMode, quantMode, Q1, Q2, Q3);
+  int width = 512, height = 512;
+  unsigned char *inData = readImageData(imagePath, width, height);
+  processQuantize(inData, width, height, colorMode, quantMode, Q1, Q2, Q3);
+
+  MyFrame *frame = new MyFrame("Image Display", inData, width, height);
   frame->Show(true);
 
   // return true to continue, false to exit the application
@@ -110,41 +114,13 @@ bool MyApp::OnInit()
  * Constructor for the MyFrame class.
  * Here we read the pixel data from the file and set up the scrollable window.
  */
-MyFrame::MyFrame(const wxString &title, string imagePath, int colorMode, int quantMode, int Q1, int Q2, int Q3)
+MyFrame::MyFrame(const wxString &title, unsigned char *inData, int w, int h)
     : wxFrame(NULL, wxID_ANY, title)
 {
-
   // Modify the height and width values here to read and display an image with
   // different dimensions.
-  width = 512;
-  height = 512;
-
-  unsigned char *inData = readImageData(imagePath, width, height);
-
-  // Process image here
-
-  // Convert data to float to support both RGB and YUV
-  float *floatBuffer = (float *)malloc(width * height * 3 * sizeof(float));
-  if (!floatBuffer)
-  {
-    cerr << "Failed to allocate float buffer\n";
-    exit(1);
-  }
-  for (int i = 0; i < width * height * 3; i++)
-  {
-    floatBuffer[i] = inData[i];
-  }
-
-  // Quantization
-  if (!(colorMode == 1 && quantMode == 1 && Q1 == 8 && Q2 == 8 && Q3 == 8))
-    processQuantize(floatBuffer, width, height, colorMode, quantMode, Q1, Q2, Q3);
-
-  for (int i = 0; i < width * height * 3; ++i)
-  {
-    inData[i] = (unsigned char)clamp((int)round(floatBuffer[i]), 0, 255);
-  }
-
-  free(floatBuffer);
+  width = w;
+  height = h;
 
   // the last argument is static_data, if it is false, after this call the
   // pointer to the data is owned by the wxImage object, which will be
@@ -389,26 +365,64 @@ void optimizedQuantize(float *data, int width, int height, int Q1, int Q2, int Q
 
 /**
  * Process quantization
- * data: float buffer [0,255] per channel
+ * inData: unsigned char buffer [0,255] per channel (input/output)
  * colorMode: 1=RGB, 2=YUV
  * quantMode: 1=uniform, 2=optimized
  * Q1,Q2,Q3: bits per channel
+ * return: total absolute error (integer sum of |orig - quantized|)
  */
-void processQuantize(float *data, int width, int height, int colorMode, int quantMode, int Q1, int Q2, int Q3)
+long long processQuantize(unsigned char *inData, int width, int height, int colorMode, int quantMode, int Q1, int Q2, int Q3)
 {
+  // skip quantize when 1 1 8 8 8
+  if (colorMode == 1 && quantMode == 1 && Q1 == 8 && Q2 == 8 && Q3 == 8)
+    return 0;
+
+  int N = width * height * 3;
+
+  // Allocate buffers
+  float *floatBuffer = (float *)malloc(N * sizeof(float));
+  float *origBuffer = (float *)malloc(N * sizeof(float));
+  if (!floatBuffer || !origBuffer)
+  {
+    cerr << "Failed to allocate buffer\n";
+    exit(1);
+  }
+
+  // Copy input data to float + keep original
+  for (int i = 0; i < N; i++)
+  {
+    floatBuffer[i] = inData[i];
+    origBuffer[i] = inData[i];
+  }
+
   // Convert to YUV if needed
   if (colorMode == 2)
-    RGBtoYUV(data, width, height, true);
+    RGBtoYUV(floatBuffer, width, height, true);
 
   // Apply quantization
   if (quantMode == 1)
-    uniformQuantize(data, width, height, Q1, Q2, Q3);
+    uniformQuantize(floatBuffer, width, height, Q1, Q2, Q3);
   else
-    optimizedQuantize(data, width, height, Q1, Q2, Q3);
+    optimizedQuantize(floatBuffer, width, height, Q1, Q2, Q3);
 
   // Convert back to RGB if needed
   if (colorMode == 2)
-    YUVtoRGB(data, width, height, true);
+    YUVtoRGB(floatBuffer, width, height, true);
+
+  // Convert back and compute error
+  long long totalError = 0;
+  for (int i = 0; i < N; ++i)
+  {
+    int val = clamp((int)round(floatBuffer[i]), 0, 255);
+    inData[i] = (unsigned char)val;
+
+    totalError += llabs((long long)origBuffer[i] - val);
+  }
+
+  free(floatBuffer);
+  free(origBuffer);
+
+  return totalError;
 }
 
 wxIMPLEMENT_APP(MyApp);
